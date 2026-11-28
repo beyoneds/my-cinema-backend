@@ -311,6 +311,50 @@ app.get('/api/proxy', async (req, res) => {
   }
 });
 
+const TMDB_API_KEY = process.env.TMDB_API_KEY || 'ed92c2b01d3a451ed7a021d9512da545';
+const TMDB_BASE = 'https://api.themoviedb.org/3';
+const tmdbCache = new Map();
+const TMDB_CACHE_TTL_MS = 5 * 60 * 1000;
+
+app.get('/api/tmdb', async (req, res) => {
+  const endpoint = String(req.query.path || '').trim();
+  if (!endpoint.startsWith('/') || endpoint.includes('..') || endpoint.includes('://')) {
+    return res.status(400).json({ error: 'Invalid TMDB path' });
+  }
+
+  const params = new URLSearchParams();
+  for (const [k, v] of Object.entries(req.query)) {
+    if (k === 'path' || k === 'api_key') continue;
+    if (v !== undefined && v !== '') params.set(k, String(v));
+  }
+  params.set('api_key', TMDB_API_KEY);
+
+  const cacheKey = `${endpoint}?${params.toString()}`;
+  const cached = tmdbCache.get(cacheKey);
+  if (cached && Date.now() - cached.ts < TMDB_CACHE_TTL_MS) {
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    return res.json(cached.data);
+  }
+
+  try {
+    const response = await axios.get(`${TMDB_BASE}${endpoint}?${params.toString()}`, {
+      timeout: 12000,
+      headers: { Accept: 'application/json' },
+    });
+    if (tmdbCache.size > 400) {
+      const oldestKey = tmdbCache.keys().next().value;
+      if (oldestKey) tmdbCache.delete(oldestKey);
+    }
+    tmdbCache.set(cacheKey, { ts: Date.now(), data: response.data });
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    return res.json(response.data);
+  } catch (err) {
+    const status = err.response?.status || 502;
+    console.error('TMDB proxy error:', err.message);
+    return res.status(status).json({ error: 'TMDB request failed', details: err.message });
+  }
+});
+
 app.listen(PORT, () => {
   console.log(`Сервер запущен: http://localhost:${PORT}`);
 });
