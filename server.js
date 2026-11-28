@@ -4,6 +4,7 @@ const axios = require('axios');
 const { getRezkaStreams } = require('./parsers/rezka');
 const { getKodikStreams } = require('./parsers/kodik');
 const { getAniLibertyStreams } = require('./parsers/aniliberty');
+const { getLampacStreams } = require('./parsers/lampac');
 
 const app = express();
 app.set('trust proxy', 1);
@@ -16,16 +17,39 @@ app.get('/health', (req, res) => {
 });
 
 app.get('/api/stream', async (req, res) => {
-  const { kpId, title, year, translatorId, season, episode } = req.query;
+  const {
+    kpId,
+    imdbId,
+    title,
+    originalTitle,
+    year,
+    translatorId,
+    season,
+    episode,
+    isAnime,
+    category,
+  } = req.query;
 
-  if (!kpId && !title) {
-    return res.status(400).json({ error: 'Нужен kpId или title' });
+  if (!kpId && !title && !imdbId) {
+    return res.status(400).json({ error: 'Нужен kpId, imdbId или title' });
   }
 
   const trStr = translatorId ? String(translatorId) : '';
   const wantKodikOnly = trStr.startsWith('kodik:');
   const wantAniLibertyOnly = trStr.startsWith('aniliberty:');
-  const wantRezkaOnly = Boolean(trStr && !wantKodikOnly && !wantAniLibertyOnly);
+  const wantLampacOnly = trStr.startsWith('lampac:');
+  const wantRezkaOnly = Boolean(
+    trStr && !wantKodikOnly && !wantAniLibertyOnly && !wantLampacOnly
+  );
+
+  const animeMode =
+    !wantLampacOnly &&
+    !wantRezkaOnly &&
+    (isAnime === 'true' ||
+      isAnime === '1' ||
+      category === 'anime' ||
+      wantKodikOnly ||
+      wantAniLibertyOnly);
 
   const emptyResult = {
     streams: [],
@@ -35,15 +59,37 @@ app.get('/api/stream', async (req, res) => {
     seasons: [],
   };
 
-  const [aniRes, kodikRes, rezkaRes] = await Promise.allSettled([
-    title && !wantKodikOnly && !wantRezkaOnly
+  const [aniRes, kodikRes, lampacRes, rezkaRes] = await Promise.allSettled([
+    // Для аниме — вызываем AniLiberty
+    animeMode && title && !wantKodikOnly
       ? getAniLibertyStreams(title, year, { episode })
       : Promise.resolve(emptyResult),
-    (kpId || title) && !wantAniLibertyOnly && !wantRezkaOnly
-      ? getKodikStreams(kpId || null, { title, year, translatorId: trStr || null, season, episode })
+    // Для аниме (или как резерв, если не запрошен только Lampac/Rezka) — вызываем Kodik
+    (animeMode || (!wantLampacOnly && !wantRezkaOnly)) &&
+    (kpId || title) &&
+    !wantAniLibertyOnly
+      ? getKodikStreams(kpId || null, {
+          title,
+          year,
+          translatorId: wantKodikOnly ? trStr : null,
+          season,
+          episode,
+        })
       : Promise.resolve(emptyResult),
-    title && !wantKodikOnly && !wantAniLibertyOnly
-      ? getRezkaStreams(title, year, { translatorId: trStr || null, season, episode })
+    // Для фильмов и сериалов — вызываем локальный сервер Lampac
+    !animeMode && !wantRezkaOnly
+      ? getLampacStreams(
+          { kpId, imdbId, title, originalTitle, year },
+          { translatorId: wantLampacOnly ? trStr : null, season, episode }
+        )
+      : Promise.resolve(emptyResult),
+    // Резерв HDRezka для фильмов/сериалов, если не запрошен строго Lampac
+    !animeMode && title && !wantLampacOnly
+      ? getRezkaStreams(title, year, {
+          translatorId: wantRezkaOnly ? trStr : null,
+          season,
+          episode,
+        })
       : Promise.resolve(emptyResult),
   ]);
 
@@ -51,26 +97,31 @@ app.get('/api/stream', async (req, res) => {
     aniRes.status === 'fulfilled' && aniRes.value ? aniRes.value : emptyResult;
   const kodikData =
     kodikRes.status === 'fulfilled' && kodikRes.value ? kodikRes.value : emptyResult;
+  const lampacData =
+    lampacRes.status === 'fulfilled' && lampacRes.value ? lampacRes.value : emptyResult;
   const rezkaData =
     rezkaRes.status === 'fulfilled' && rezkaRes.value ? rezkaRes.value : emptyResult;
 
   const aniStreams = Array.isArray(aniData.streams) ? aniData.streams : [];
   const kodikStreams = Array.isArray(kodikData.streams) ? kodikData.streams : [];
+  const lampacStreams = Array.isArray(lampacData.streams) ? lampacData.streams : [];
   const rezkaStreams = Array.isArray(rezkaData.streams) ? rezkaData.streams : [];
 
-  let primary = rezkaData;
+  let primary = emptyResult;
   if (wantAniLibertyOnly) primary = aniData;
   else if (wantKodikOnly) primary = kodikData;
+  else if (wantLampacOnly) primary = lampacData;
   else if (wantRezkaOnly) primary = rezkaData;
-  else if (aniStreams.length > 0) primary = aniData;
-  else if (kodikStreams.length > 0) primary = kodikData;
+  else if (animeMode) {
+    if (aniStreams.length > 0) primary = aniData;
+    else if (kodikStreams.length > 0) primary = kodikData;
+  } else {
+    if (lampacStreams.length > 0) primary = lampacData;
+    else if (rezkaStreams.length > 0) primary = rezkaData;
+    else if (kodikStreams.length > 0) primary = kodikData;
+  }
 
-  const rawStreams =
-    primary === aniData
-      ? aniStreams
-      : primary === kodikData
-        ? kodikStreams
-        : rezkaStreams;
+  const rawStreams = Array.isArray(primary.streams) ? primary.streams : [];
 
   const baseHost = `${req.protocol}://${req.get('host')}`;
   const streams = rawStreams.map((item) => ({
@@ -85,10 +136,14 @@ app.get('/api/stream', async (req, res) => {
     rawUrl: item.url,
   }));
 
-  // Объединяем доступные озвучки (AniLiberty + Kodik + Rezka) без дублей
+  // Объединяем доступные озвучки в соответствии с режимом (аниме vs фильмы/сериалы)
   const mergedTranslations = [];
   const seenTr = new Set();
-  for (const list of [aniData.translations, kodikData.translations, rezkaData.translations]) {
+  const translationSources = animeMode
+    ? [aniData.translations, kodikData.translations]
+    : [lampacData.translations, rezkaData.translations, kodikData.translations];
+
+  for (const list of translationSources) {
     for (const t of list || []) {
       if (t?.id && !seenTr.has(String(t.id))) {
         seenTr.add(String(t.id));
@@ -100,20 +155,29 @@ app.get('/api/stream', async (req, res) => {
   const seasons =
     primary.seasons?.length > 0
       ? primary.seasons
-      : kodikData.seasons?.length > 0
-        ? kodikData.seasons
-        : aniData.seasons || [];
+      : lampacData.seasons?.length > 0
+        ? lampacData.seasons
+        : kodikData.seasons?.length > 0
+          ? kodikData.seasons
+          : aniData.seasons || [];
 
   res.json({
     count: streams.length,
     streams,
     translations: mergedTranslations,
     currentTranslatorId: primary.currentTranslatorId || null,
-    isSeries: Boolean(aniData.isSeries || kodikData.isSeries || rezkaData.isSeries),
+    isSeries: Boolean(
+      primary.isSeries ||
+        lampacData.isSeries ||
+        aniData.isSeries ||
+        kodikData.isSeries ||
+        rezkaData.isSeries
+    ),
     seasons,
     errors: {
       aniliberty: aniRes.status === 'rejected' ? aniRes.reason?.message : null,
       kodik: kodikRes.status === 'rejected' ? kodikRes.reason?.message : null,
+      lampac: lampacRes.status === 'rejected' ? lampacRes.reason?.message : null,
       rezka: rezkaRes.status === 'rejected' ? rezkaRes.reason?.message : null,
     },
   });
@@ -135,18 +199,32 @@ app.get('/api/proxy', async (req, res) => {
 
     if (referer) {
       headers['Referer'] = referer;
-      headers['Origin'] = new URL(referer).origin;
+      try {
+        headers['Origin'] = new URL(referer).origin;
+      } catch {
+        // ignore invalid referer origin
+      }
     }
 
-    const isPlaylist = targetUrl.includes('.m3u8');
+    const isLikelyPlaylist =
+      /\.m3u8(\?|$)/i.test(targetUrl) ||
+      targetUrl.includes('.m3u8') ||
+      targetUrl.includes('/hls/') ||
+      targetUrl.includes('manifest');
 
     const response = await axios.get(targetUrl, {
       headers,
-      responseType: isPlaylist ? 'text' : 'stream',
+      responseType: isLikelyPlaylist ? 'text' : 'stream',
       timeout: 15000,
     });
 
-    if (isPlaylist) {
+    const contentType = String(response.headers['content-type'] || '').toLowerCase();
+    const isPlaylist =
+      isLikelyPlaylist ||
+      contentType.includes('mpegurl') ||
+      (typeof response.data === 'string' && response.data.trim().startsWith('#EXTM3U'));
+
+    if (isPlaylist && typeof response.data === 'string') {
       const baseUrl = new URL(targetUrl);
       const proxyBase = `${req.protocol}://${req.get('host')}/api/proxy`;
 
@@ -154,7 +232,20 @@ app.get('/api/proxy', async (req, res) => {
         .split('\n')
         .map((line) => {
           const trimmed = line.trim();
-          if (!trimmed || trimmed.startsWith('#')) return line;
+          if (!trimmed) return line;
+          // Перезаписываем также URI="..." внутри тегов #EXT-X-KEY / #EXT-X-MAP / #EXT-X-MEDIA
+          if (trimmed.startsWith('#')) {
+            return line.replace(/URI="([^"]+)"/g, (_m, uriVal) => {
+              try {
+                const abs = new URL(uriVal, baseUrl).toString();
+                return `URI="${proxyBase}?url=${encodeURIComponent(
+                  abs
+                )}&referer=${encodeURIComponent(referer)}"`;
+              } catch {
+                return _m;
+              }
+            });
+          }
           const absoluteUrl = new URL(trimmed, baseUrl).toString();
           return `${proxyBase}?url=${encodeURIComponent(
             absoluteUrl
