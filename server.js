@@ -39,8 +39,8 @@ app.get('/api/stream', async (req, res) => {
     title && !wantKodikOnly && !wantRezkaOnly
       ? getAniLibertyStreams(title, year, { episode })
       : Promise.resolve(emptyResult),
-    kpId && !wantAniLibertyOnly && !wantRezkaOnly
-      ? getKodikStreams(kpId, { translatorId: trStr || null, season, episode })
+    (kpId || title) && !wantAniLibertyOnly && !wantRezkaOnly
+      ? getKodikStreams(kpId || null, { title, year, translatorId: trStr || null, season, episode })
       : Promise.resolve(emptyResult),
     title && !wantKodikOnly && !wantAniLibertyOnly
       ? getRezkaStreams(title, year, { translatorId: trStr || null, season, episode })

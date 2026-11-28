@@ -175,22 +175,38 @@ async function extractStreamsFromLink(iframeUrl, translationTitle) {
 }
 
 async function getKodikStreams(kpId, options = {}) {
-  if (!kpId) return EMPTY_RESULT;
+  const title = options.title ? String(options.title).trim() : '';
+  if (!kpId && !title) return EMPTY_RESULT;
 
   const token = await getWorkingToken();
 
-  // 1. Поиск в базе Kodik по kinopoisk_id со списком сезонов и серий
+  // 1. Поиск в базе Kodik по kinopoisk_id или по названию (для аниме из AniLiberty)
+  const searchParams = {
+    token,
+    with_episodes: true,
+  };
+  if (kpId) {
+    searchParams.kinopoisk_id = kpId;
+  } else {
+    searchParams.title = title;
+  }
+
   const { data } = await axios.post('https://kodik-api.com/search', null, {
-    params: {
-      token,
-      kinopoisk_id: kpId,
-      with_episodes: true,
-    },
+    params: searchParams,
     timeout: 10000,
   });
 
-  const results = Array.isArray(data?.results) ? data.results.filter((r) => r?.link) : [];
+  let results = Array.isArray(data?.results) ? data.results.filter((r) => r?.link) : [];
   if (results.length === 0) return EMPTY_RESULT;
+
+  // При поиске по названию фильтруем по году (если передан и есть совпадения)
+  if (!kpId && options.year) {
+    const y = Number(options.year);
+    const byYear = results.filter((r) => Math.abs(Number(r.year) - y) <= 1);
+    if (byYear.length > 0) {
+      results = byYear;
+    }
+  }
 
   // 2. Собираем все доступные озвучки (с префиксом kodik: для точного переключения)
   const translations = [];
