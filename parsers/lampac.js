@@ -128,6 +128,28 @@ function cleanStreamUrl(u) {
   return normalizeUrl(hls);
 }
 
+function extractRefererFromObj(obj) {
+  if (!obj || typeof obj !== 'object') return '';
+  if (typeof obj.referer === 'string' && obj.referer.trim()) return obj.referer.trim();
+  if (typeof obj.Referer === 'string' && obj.Referer.trim()) return obj.Referer.trim();
+  const hdrs = obj.headers;
+  if (hdrs && typeof hdrs === 'object') {
+    for (const [k, v] of Object.entries(hdrs)) {
+      const low = k.toLowerCase();
+      if (low === 'referer' && typeof v === 'string' && v.trim()) {
+        return v.trim();
+      }
+    }
+    for (const [k, v] of Object.entries(hdrs)) {
+      const low = k.toLowerCase();
+      if (low === 'origin' && typeof v === 'string' && v.trim()) {
+        return v.trim();
+      }
+    }
+  }
+  return '';
+}
+
 async function extractQualitiesFromItem(item, sourceName) {
   if (!item || typeof item !== 'object') return [];
 
@@ -141,16 +163,25 @@ async function extractQualitiesFromItem(item, sourceName) {
     try {
       const callData = await lampacGet(item.url);
       if (callData && typeof callData === 'object') {
-        resolved = { ...item, ...callData };
+        resolved = {
+          ...item,
+          ...callData,
+          headers: {
+            ...(item.headers && typeof item.headers === 'object' ? item.headers : {}),
+            ...(callData.headers && typeof callData.headers === 'object' ? callData.headers : {}),
+          },
+        };
       }
     } catch {
       // используем исходный объект
     }
   }
 
+  const itemReferer = extractRefererFromObj(resolved) || extractRefererFromObj(item);
+
   const streams = [];
   const seenUrls = new Set();
-  const pushStream = (qualityLabel, rawStreamUrl) => {
+  const pushStream = (qualityLabel, rawStreamUrl, streamObj = null) => {
     const url = cleanStreamUrl(rawStreamUrl);
     if (!url || (!url.startsWith('http://') && !url.startsWith('https://'))) return;
     if (seenUrls.has(url)) return;
@@ -159,7 +190,7 @@ async function extractQualitiesFromItem(item, sourceName) {
       source: sourceName || 'Lampac',
       quality: String(qualityLabel || 'Auto').replace(/<[^>]*>/g, '').trim(),
       url,
-      referer: '',
+      referer: extractRefererFromObj(streamObj) || itemReferer,
     });
   };
 
@@ -171,7 +202,7 @@ async function extractQualitiesFromItem(item, sourceName) {
 
   if (Array.isArray(resolved.streams)) {
     for (const s of resolved.streams) {
-      pushStream(s.quality || s.label || 'Auto', s.url || s.stream);
+      pushStream(s.quality || s.label || 'Auto', s.url || s.stream, s);
     }
   }
 
