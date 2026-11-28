@@ -113,11 +113,13 @@ async function tryMirror(mirror, title, year, options = {}) {
 
   const $page = cheerio.load(pageHtml);
   const translations = [];
+  const seenIds = new Set();
 
-  $page('#translators-list .b-translator__item').each((_, el) => {
+  $page('[data-translator_id]').each((_, el) => {
     const id = $page(el).attr('data-translator_id');
     const name = ($page(el).attr('title') || $page(el).text() || '').trim();
-    if (id && name) {
+    if (id && name && !seenIds.has(String(id))) {
+      seenIds.add(String(id));
       translations.push({ id: String(id), name });
     }
   });
@@ -128,8 +130,11 @@ async function tryMirror(mirror, title, year, options = {}) {
 
   const isSeries = Boolean(seriesMatch && !movieMatch);
   const movieId = movieMatch?.[1] || seriesMatch?.[1] || idFromUrl;
+
+  // Если озвучки нашлись — берём первую русскую (не 238), иначе запасной 56 (Дубляж)
+  const firstRu = translations.find((t) => t.id !== '238');
   const defaultTranslatorId =
-    movieMatch?.[2] || seriesMatch?.[2] || translations[0]?.id || '238';
+    firstRu?.id || movieMatch?.[2] || seriesMatch?.[2] || '56';
   const activeTranslatorId = options.translatorId
     ? String(options.translatorId)
     : String(defaultTranslatorId);
@@ -189,7 +194,9 @@ async function tryMirror(mirror, title, year, options = {}) {
 }
 
 async function getRezkaStreams(title, year = '', options = {}) {
-  if (!title) return { streams: [], translations: [], currentTranslatorId: null, isSeries: false };
+  if (!title) {
+    return { streams: [], translations: [], currentTranslatorId: null, isSeries: false };
+  }
 
   for (const mirror of MIRRORS) {
     try {
