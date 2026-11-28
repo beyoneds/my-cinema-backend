@@ -1,10 +1,13 @@
 const express = require('express');
 const cors = require('cors');
 const axios = require('axios');
+const https = require('https');
 const { getRezkaStreams } = require('./parsers/rezka');
 const { getKodikStreams } = require('./parsers/kodik');
 const { getAniLibertyStreams } = require('./parsers/aniliberty');
 const { getLampacStreams } = require('./parsers/lampac');
+
+const insecureHttpsAgent = new https.Agent({ rejectUnauthorized: false });
 
 const app = express();
 app.set('trust proxy', 1);
@@ -206,16 +209,28 @@ app.get('/api/proxy', async (req, res) => {
       }
     }
 
+    if (req.headers.range) {
+      headers['Range'] = req.headers.range;
+    }
+
+    const lowerTarget = targetUrl.toLowerCase();
+    const isDirectMediaFile =
+      /\.(mp4|mkv|webm|ts|m4s|aac|mp3)(\?|$|#)/i.test(targetUrl) &&
+      !lowerTarget.includes('.m3u8');
+
     const isLikelyPlaylist =
-      /\.m3u8(\?|$)/i.test(targetUrl) ||
-      targetUrl.includes('.m3u8') ||
-      targetUrl.includes('/hls/') ||
-      targetUrl.includes('manifest');
+      !isDirectMediaFile &&
+      (/\.m3u8(\?|$|#)/i.test(targetUrl) ||
+        lowerTarget.includes('.m3u8') ||
+        lowerTarget.includes('manifest'));
 
     const response = await axios.get(targetUrl, {
       headers,
+      httpsAgent: insecureHttpsAgent,
       responseType: isLikelyPlaylist ? 'text' : 'stream',
-      timeout: 15000,
+      maxRedirects: 5,
+      timeout: isLikelyPlaylist ? 15000 : 30000,
+      validateStatus: (status) => status >= 200 && status < 400,
     });
 
     const contentType = String(response.headers['content-type'] || '').toLowerCase();
@@ -233,7 +248,6 @@ app.get('/api/proxy', async (req, res) => {
         .map((line) => {
           const trimmed = line.trim();
           if (!trimmed) return line;
-          // Перезаписываем также URI="..." внутри тегов #EXT-X-KEY / #EXT-X-MAP / #EXT-X-MEDIA
           if (trimmed.startsWith('#')) {
             return line.replace(/URI="([^"]+)"/g, (_m, uriVal) => {
               try {
@@ -257,13 +271,43 @@ app.get('/api/proxy', async (req, res) => {
       return res.send(rewritten);
     }
 
-    if (response.headers['content-type']) {
-      res.setHeader('Content-Type', response.headers['content-type']);
+    // Потоковая отдача видео (.mp4 / сегментов) с поддержкой 206 Partial Content и Range
+    res.status(response.status);
+
+    const passthroughHeaders = [
+      'content-type',
+      'content-length',
+      'content-range',
+      'accept-ranges',
+      'cache-control',
+      'etag',
+      'last-modified',
+    ];
+    for (const h of passthroughHeaders) {
+      if (response.headers[h]) {
+        res.setHeader(h, response.headers[h]);
+      }
     }
+    if (!response.headers['accept-ranges']) {
+      res.setHeader('Accept-Ranges', 'bytes');
+    }
+
+    req.on('close', () => {
+      if (!res.writableEnded && response.data && typeof response.data.destroy === 'function') {
+        response.data.destroy();
+      }
+    });
+
+    response.data.on('error', () => {
+      if (!res.writableEnded) res.end();
+    });
+
     response.data.pipe(res);
   } catch (err) {
     console.error('Proxy error:', err.message);
-    res.status(502).send('Proxy error');
+    if (!res.headersSent) {
+      res.status(502).send('Proxy error');
+    }
   }
 });
 
