@@ -117,6 +117,25 @@ function isValidStreamUrl(u) {
   );
 }
 
+function qualityScore(label) {
+  const s = String(label || '').toLowerCase();
+  if (s.includes('2160') || s.includes('4k') || s.includes('uhd')) return 2160;
+  if (s.includes('1440') || s.includes('2k') || s.includes('qhd')) return 1440;
+  if (s.includes('1080') && (s.includes('ultra') || s.includes('+') || s.includes('hd+'))) return 1090;
+  if (s.includes('1080') || s.includes('full')) return 1080;
+  const m = s.match(/(\d{3,4})/);
+  return m ? Number(m[1]) : 0;
+}
+
+function maxStreamQuality(streams) {
+  let max = 0;
+  for (const s of streams || []) {
+    const sc = qualityScore(s.quality);
+    if (sc > max) max = sc;
+  }
+  return max;
+}
+
 function cleanStreamUrl(u) {
   if (!u || typeof u !== 'string') return '';
   // Если в строке несколько зеркал через " or ", берём первое HLS/HTTP
@@ -215,6 +234,9 @@ async function extractQualitiesFromItem(item, sourceName) {
       );
     }
   }
+
+  // Сортируем от максимального качества (4K / 2K / 1080p Ultra / 1080p) к минимальному
+  streams.sort((a, b) => qualityScore(b.quality) - qualityScore(a.quality));
 
   return streams;
 }
@@ -499,33 +521,57 @@ async function getLampacStreams(params = {}, options = {}) {
       ]
     : sources;
 
-  const allTranslations = [];
-  const seenTrIds = new Set();
-  let primaryResult = null;
+  // Если запрошен конкретный источник — сначала запрашиваем только его
+  if (reqSourceKey) {
+    const targetSrc = sources.find((s) => s.key === reqSourceKey);
+    if (targetSrc) {
+      try {
+        const res = await querySingleLampacSource(targetSrc, baseQuery, {
+          season: options.season,
+          episode: options.episode,
+          voiceKey: reqVoiceKey,
+        });
+        if (res && res.streams.length > 0) {
+          return res;
+        }
+      } catch (err) {
+        console.log(`[Lampac] Источник ${targetSrc.name} ошибка: ${err.message}`);
+      }
+    }
+  }
 
-  for (const source of candidates) {
-    try {
-      const res = await querySingleLampacSource(source, baseQuery, {
+  // Опрашиваем доступные источники параллельно и выбираем тот, у которого выше качество (4K/2K/1080p Ultra)
+  const settled = await Promise.allSettled(
+    candidates.map((source) =>
+      querySingleLampacSource(source, baseQuery, {
         season: options.season,
         episode: options.episode,
         voiceKey: source.key === reqSourceKey ? reqVoiceKey : '',
-      });
-      if (!res || res.streams.length === 0) continue;
+      })
+    )
+  );
 
-      for (const t of res.translations || []) {
-        if (t?.id && !seenTrIds.has(t.id)) {
-          seenTrIds.add(t.id);
-          allTranslations.push(t);
-        }
-      }
+  const allTranslations = [];
+  const seenTrIds = new Set();
+  let primaryResult = null;
+  let bestQuality = -1;
 
-      if (!primaryResult) {
-        primaryResult = res;
-        // Если запрашивали конкретный источник — сразу выходим
-        if (reqSourceKey && source.key === reqSourceKey) break;
+  for (const outcome of settled) {
+    if (outcome.status !== 'fulfilled') continue;
+    const res = outcome.value;
+    if (!res || res.streams.length === 0) continue;
+
+    for (const t of res.translations || []) {
+      if (t?.id && !seenTrIds.has(t.id)) {
+        seenTrIds.add(t.id);
+        allTranslations.push(t);
       }
-    } catch (err) {
-      console.log(`[Lampac] Источник ${source.name} ошибка: ${err.message}`);
+    }
+
+    const q = maxStreamQuality(res.streams);
+    if (!primaryResult || q > bestQuality) {
+      primaryResult = res;
+      bestQuality = q;
     }
   }
 
