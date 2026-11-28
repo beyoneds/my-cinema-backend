@@ -3,6 +3,7 @@ const cors = require('cors');
 const axios = require('axios');
 const { getRezkaStreams } = require('./parsers/rezka');
 const { getKodikStreams } = require('./parsers/kodik');
+const { getAniLibertyStreams } = require('./parsers/aniliberty');
 
 const app = express();
 app.set('trust proxy', 1);
@@ -23,7 +24,8 @@ app.get('/api/stream', async (req, res) => {
 
   const trStr = translatorId ? String(translatorId) : '';
   const wantKodikOnly = trStr.startsWith('kodik:');
-  const wantRezkaOnly = Boolean(trStr && !wantKodikOnly);
+  const wantAniLibertyOnly = trStr.startsWith('aniliberty:');
+  const wantRezkaOnly = Boolean(trStr && !wantKodikOnly && !wantAniLibertyOnly);
 
   const emptyResult = {
     streams: [],
@@ -33,68 +35,84 @@ app.get('/api/stream', async (req, res) => {
     seasons: [],
   };
 
-  const [kodikRes, rezkaRes] = await Promise.allSettled([
-    kpId && !wantRezkaOnly
+  const [aniRes, kodikRes, rezkaRes] = await Promise.allSettled([
+    title && !wantKodikOnly && !wantRezkaOnly
+      ? getAniLibertyStreams(title, year, { episode })
+      : Promise.resolve(emptyResult),
+    kpId && !wantAniLibertyOnly && !wantRezkaOnly
       ? getKodikStreams(kpId, { translatorId: trStr || null, season, episode })
       : Promise.resolve(emptyResult),
-    title && !wantKodikOnly
+    title && !wantKodikOnly && !wantAniLibertyOnly
       ? getRezkaStreams(title, year, { translatorId: trStr || null, season, episode })
       : Promise.resolve(emptyResult),
   ]);
 
+  const aniData =
+    aniRes.status === 'fulfilled' && aniRes.value ? aniRes.value : emptyResult;
   const kodikData =
-    kodikRes.status === 'fulfilled' && kodikRes.value
-      ? kodikRes.value
-      : emptyResult;
-
+    kodikRes.status === 'fulfilled' && kodikRes.value ? kodikRes.value : emptyResult;
   const rezkaData =
-    rezkaRes.status === 'fulfilled' && rezkaRes.value
-      ? rezkaRes.value
-      : emptyResult;
+    rezkaRes.status === 'fulfilled' && rezkaRes.value ? rezkaRes.value : emptyResult;
 
+  const aniStreams = Array.isArray(aniData.streams) ? aniData.streams : [];
   const kodikStreams = Array.isArray(kodikData.streams) ? kodikData.streams : [];
   const rezkaStreams = Array.isArray(rezkaData.streams) ? rezkaData.streams : [];
 
-  const primary =
-    wantKodikOnly || (kodikStreams.length > 0 && rezkaStreams.length === 0)
-      ? kodikData
-      : rezkaStreams.length > 0
-        ? rezkaData
-        : kodikData;
+  let primary = rezkaData;
+  if (wantAniLibertyOnly) primary = aniData;
+  else if (wantKodikOnly) primary = kodikData;
+  else if (wantRezkaOnly) primary = rezkaData;
+  else if (aniStreams.length > 0) primary = aniData;
+  else if (kodikStreams.length > 0) primary = kodikData;
 
   const rawStreams =
-    primary === kodikData
-      ? [...kodikStreams, ...rezkaStreams]
-      : [...rezkaStreams, ...kodikStreams];
+    primary === aniData
+      ? aniStreams
+      : primary === kodikData
+        ? kodikStreams
+        : rezkaStreams;
 
   const baseHost = `${req.protocol}://${req.get('host')}`;
   const streams = rawStreams.map((item) => ({
     source: item.source,
     quality: item.quality,
-    proxyUrl: `${baseHost}/api/proxy?url=${encodeURIComponent(
-      item.url
-    )}&referer=${encodeURIComponent(item.referer || '')}`,
+    proxyUrl:
+      item.source === 'AniLiberty'
+        ? item.url
+        : `${baseHost}/api/proxy?url=${encodeURIComponent(
+            item.url
+          )}&referer=${encodeURIComponent(item.referer || '')}`,
     rawUrl: item.url,
   }));
 
-  const translations =
-    primary.translations?.length > 0
-      ? primary.translations
-      : [...(kodikData.translations || []), ...(rezkaData.translations || [])];
+  // Объединяем доступные озвучки (AniLiberty + Kodik + Rezka) без дублей
+  const mergedTranslations = [];
+  const seenTr = new Set();
+  for (const list of [aniData.translations, kodikData.translations, rezkaData.translations]) {
+    for (const t of list || []) {
+      if (t?.id && !seenTr.has(String(t.id))) {
+        seenTr.add(String(t.id));
+        mergedTranslations.push(t);
+      }
+    }
+  }
 
   const seasons =
     primary.seasons?.length > 0
       ? primary.seasons
-      : kodikData.seasons || rezkaData.seasons || [];
+      : kodikData.seasons?.length > 0
+        ? kodikData.seasons
+        : aniData.seasons || [];
 
   res.json({
     count: streams.length,
     streams,
-    translations,
+    translations: mergedTranslations,
     currentTranslatorId: primary.currentTranslatorId || null,
-    isSeries: Boolean(kodikData.isSeries || rezkaData.isSeries),
+    isSeries: Boolean(aniData.isSeries || kodikData.isSeries || rezkaData.isSeries),
     seasons,
     errors: {
+      aniliberty: aniRes.status === 'rejected' ? aniRes.reason?.message : null,
       kodik: kodikRes.status === 'rejected' ? kodikRes.reason?.message : null,
       rezka: rezkaRes.status === 'rejected' ? rezkaRes.reason?.message : null,
     },
