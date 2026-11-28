@@ -112,11 +112,22 @@ async function extractStreamsFromLink(iframeUrl, translationTitle) {
   });
 
   const urlParamsMatch = html.match(/var\s+urlParams\s*=\s*'([^']+)'/);
-  const typeMatch = html.match(/videoInfo\.type\s*=\s*'([^']+)'/);
-  const hashMatch = html.match(/videoInfo\.hash\s*=\s*'([^']+)'/);
-  const idMatch = html.match(/videoInfo\.id\s*=\s*'([^']+)'/);
+  const urlPathMatch = iframeUrl.match(/\/(seria|video|serial)\/(\d+)\/([a-f0-9]+)/i);
 
-  if (!urlParamsMatch || !typeMatch || !hashMatch || !idMatch) return [];
+  const videoType =
+    html.match(/videoInfo\.type\s*=\s*['"]([^'"]+)['"]/)?.[1] ||
+    html.match(/var\s+type\s*=\s*['"]([^'"]+)['"]/)?.[1] ||
+    urlPathMatch?.[1];
+  const videoId =
+    html.match(/videoInfo\.id\s*=\s*['"]([^'"]+)['"]/)?.[1] ||
+    html.match(/var\s+id\s*=\s*['"]([^'"]+)['"]/)?.[1] ||
+    urlPathMatch?.[2];
+  const videoHash =
+    html.match(/videoInfo\.hash\s*=\s*['"]([^'"]+)['"]/)?.[1] ||
+    html.match(/var\s+hash\s*=\s*['"]([^'"]+)['"]/)?.[1] ||
+    urlPathMatch?.[3];
+
+  if (!urlParamsMatch || !videoType || !videoHash || !videoId) return [];
 
   const urlParams = JSON.parse(urlParamsMatch[1]);
   const origin = new URL(iframeUrl).origin;
@@ -128,9 +139,9 @@ async function extractStreamsFromLink(iframeUrl, translationTitle) {
     pd_sign: urlParams.pd_sign || '',
     ref: urlParams.ref || '',
     ref_sign: urlParams.ref_sign || '',
-    type: typeMatch[1],
-    hash: hashMatch[1],
-    id: idMatch[1],
+    type: videoType,
+    hash: videoHash,
+    id: videoId,
   });
 
   const { data: linksData } = await axios.post(`${origin}/ftor`, form.toString(), {
