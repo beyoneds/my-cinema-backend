@@ -21,22 +21,51 @@ app.get('/api/stream', async (req, res) => {
     return res.status(400).json({ error: 'Нужен kpId или title' });
   }
 
+  const trStr = translatorId ? String(translatorId) : '';
+  const wantKodikOnly = trStr.startsWith('kodik:');
+  const wantRezkaOnly = Boolean(trStr && !wantKodikOnly);
+
+  const emptyResult = {
+    streams: [],
+    translations: [],
+    currentTranslatorId: null,
+    isSeries: false,
+    seasons: [],
+  };
+
   const [kodikRes, rezkaRes] = await Promise.allSettled([
-    kpId && !translatorId ? getKodikStreams(kpId) : Promise.resolve([]),
-    title
-      ? getRezkaStreams(title, year, { translatorId, season, episode })
-      : Promise.resolve({ streams: [], translations: [], currentTranslatorId: null, isSeries: false }),
+    kpId && !wantRezkaOnly
+      ? getKodikStreams(kpId, { translatorId: trStr || null, season, episode })
+      : Promise.resolve(emptyResult),
+    title && !wantKodikOnly
+      ? getRezkaStreams(title, year, { translatorId: trStr || null, season, episode })
+      : Promise.resolve(emptyResult),
   ]);
+
+  const kodikData =
+    kodikRes.status === 'fulfilled' && kodikRes.value
+      ? kodikRes.value
+      : emptyResult;
 
   const rezkaData =
     rezkaRes.status === 'fulfilled' && rezkaRes.value
       ? rezkaRes.value
-      : { streams: [], translations: [], currentTranslatorId: null, isSeries: false };
+      : emptyResult;
 
-  const rawStreams = [
-    ...(kodikRes.status === 'fulfilled' ? kodikRes.value : []),
-    ...(Array.isArray(rezkaData.streams) ? rezkaData.streams : []),
-  ];
+  const kodikStreams = Array.isArray(kodikData.streams) ? kodikData.streams : [];
+  const rezkaStreams = Array.isArray(rezkaData.streams) ? rezkaData.streams : [];
+
+  const primary =
+    wantKodikOnly || (kodikStreams.length > 0 && rezkaStreams.length === 0)
+      ? kodikData
+      : rezkaStreams.length > 0
+        ? rezkaData
+        : kodikData;
+
+  const rawStreams =
+    primary === kodikData
+      ? [...kodikStreams, ...rezkaStreams]
+      : [...rezkaStreams, ...kodikStreams];
 
   const baseHost = `${req.protocol}://${req.get('host')}`;
   const streams = rawStreams.map((item) => ({
@@ -48,12 +77,23 @@ app.get('/api/stream', async (req, res) => {
     rawUrl: item.url,
   }));
 
+  const translations =
+    primary.translations?.length > 0
+      ? primary.translations
+      : [...(kodikData.translations || []), ...(rezkaData.translations || [])];
+
+  const seasons =
+    primary.seasons?.length > 0
+      ? primary.seasons
+      : kodikData.seasons || rezkaData.seasons || [];
+
   res.json({
     count: streams.length,
     streams,
-    translations: rezkaData.translations || [],
-    currentTranslatorId: rezkaData.currentTranslatorId || null,
-    isSeries: Boolean(rezkaData.isSeries),
+    translations,
+    currentTranslatorId: primary.currentTranslatorId || null,
+    isSeries: Boolean(kodikData.isSeries || rezkaData.isSeries),
+    seasons,
     errors: {
       kodik: kodikRes.status === 'rejected' ? kodikRes.reason?.message : null,
       rezka: rezkaRes.status === 'rejected' ? rezkaRes.reason?.message : null,

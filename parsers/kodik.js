@@ -10,6 +10,14 @@ const HEADERS = {
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36',
 };
 
+const EMPTY_RESULT = {
+  streams: [],
+  translations: [],
+  currentTranslatorId: null,
+  isSeries: false,
+  seasons: [],
+};
+
 // Расшифровка токена по алгоритму из TOKENS.md
 function decryptKodikToken(tkn) {
   const half = Math.floor(tkn.length / 2);
@@ -67,26 +75,37 @@ function decodeKodikUrl(encoded) {
   }
 }
 
-async function getKodikStreams(kpId) {
-  if (!kpId) return [];
+function normalizeUrl(link) {
+  if (!link || typeof link !== 'string') return '';
+  return link.startsWith('//') ? 'https:' + link : link;
+}
 
-  const token = await getWorkingToken();
+function parseKodikSeasons(rawSeasons) {
+  if (!rawSeasons || typeof rawSeasons !== 'object') return [];
+  const seasons = [];
 
-  // 1. Поиск в базе Kodik по kinopoisk_id (POST-запрос)
-  const { data } = await axios.post('https://kodik-api.com/search', null, {
-    params: {
-      token,
-      kinopoisk_id: kpId,
-    },
-    timeout: 10000,
-  });
+  const seasonNums = Object.keys(rawSeasons)
+    .map((k) => Number(k))
+    .filter((n) => Number.isFinite(n) && n > 0)
+    .sort((a, b) => a - b);
 
-  const first = data?.results?.[0];
-  if (!first?.link) return [];
+  for (const sNum of seasonNums) {
+    const entry = rawSeasons[String(sNum)];
+    const epObj = entry?.episodes;
+    if (!epObj || typeof epObj !== 'object') continue;
+    const episodes = Object.keys(epObj)
+      .map((k) => Number(k))
+      .filter((n) => Number.isFinite(n) && n > 0)
+      .sort((a, b) => a - b);
+    if (episodes.length > 0) {
+      seasons.push({ season: sNum, episodes });
+    }
+  }
 
-  const iframeUrl = first.link.startsWith('//') ? 'https:' + first.link : first.link;
+  return seasons;
+}
 
-  // 2. Загружаем HTML плеера Kodik и вытаскиваем параметры для получения .m3u8
+async function extractStreamsFromLink(iframeUrl, translationTitle) {
   const { data: html } = await axios.get(iframeUrl, {
     headers: HEADERS,
     timeout: 10000,
@@ -102,7 +121,6 @@ async function getKodikStreams(kpId) {
   const urlParams = JSON.parse(urlParamsMatch[1]);
   const origin = new URL(iframeUrl).origin;
 
-  // 3. Запрашиваем прямые ссылки у плеера
   const form = new URLSearchParams({
     d: urlParams.d || '',
     d_sign: urlParams.d_sign || '',
@@ -134,7 +152,7 @@ async function getKodikStreams(kpId) {
     const url = src.startsWith('http') ? src : decodeKodikUrl(src);
     if (url.startsWith('http')) {
       streams.push({
-        source: `Kodik (${first.translation?.title || 'Озвучка'})`,
+        source: `Kodik (${translationTitle || 'Озвучка'})`,
         quality: `${quality}p`,
         url,
         referer: origin + '/',
@@ -143,6 +161,90 @@ async function getKodikStreams(kpId) {
   }
 
   return streams;
+}
+
+async function getKodikStreams(kpId, options = {}) {
+  if (!kpId) return EMPTY_RESULT;
+
+  const token = await getWorkingToken();
+
+  // 1. Поиск в базе Kodik по kinopoisk_id со списком сезонов и серий
+  const { data } = await axios.post('https://kodik-api.com/search', null, {
+    params: {
+      token,
+      kinopoisk_id: kpId,
+      with_episodes: true,
+    },
+    timeout: 10000,
+  });
+
+  const results = Array.isArray(data?.results) ? data.results.filter((r) => r?.link) : [];
+  if (results.length === 0) return EMPTY_RESULT;
+
+  // 2. Собираем все доступные озвучки (с префиксом kodik: для точного переключения)
+  const translations = [];
+  const seenTr = new Set();
+  for (const r of results) {
+    const rawId = r.translation?.id;
+    const name = r.translation?.title || 'Озвучка';
+    const id = `kodik:${rawId ?? name}`;
+    if (!seenTr.has(id)) {
+      seenTr.add(id);
+      translations.push({ id, name });
+    }
+  }
+
+  // 3. Выбираем запрошенную озвучку или первую доступную
+  const reqTr = options.translatorId ? String(options.translatorId) : '';
+  let selected = null;
+  if (reqTr.startsWith('kodik:')) {
+    const rawReqId = reqTr.slice('kodik:'.length);
+    selected = results.find(
+      (r) => String(r.translation?.id ?? r.translation?.title) === rawReqId
+    );
+  }
+  if (!selected) {
+    selected = results[0];
+  }
+
+  const seasons = parseKodikSeasons(selected.seasons);
+  const isSeries =
+    seasons.length > 0 ||
+    String(selected.type || '').includes('serial');
+
+  // 4. Выбираем ссылку на конкретный сезон и серию (для сериалов/аниме)
+  let targetLink = selected.link;
+  if (seasons.length > 0) {
+    const reqSeason = Number(options.season) || seasons[0].season;
+    const seasonObj =
+      seasons.find((s) => s.season === reqSeason) || seasons[0];
+    const reqEp = Number(options.episode) || seasonObj.episodes[0];
+    const epNum = seasonObj.episodes.includes(reqEp)
+      ? reqEp
+      : seasonObj.episodes[0];
+
+    const epLink =
+      selected.seasons?.[String(seasonObj.season)]?.episodes?.[String(epNum)];
+    if (epLink) {
+      targetLink = epLink;
+    }
+  }
+
+  const iframeUrl = normalizeUrl(targetLink);
+  if (!iframeUrl) return EMPTY_RESULT;
+
+  const streams = await extractStreamsFromLink(
+    iframeUrl,
+    selected.translation?.title || 'Озвучка'
+  );
+
+  return {
+    streams,
+    translations,
+    currentTranslatorId: `kodik:${selected.translation?.id ?? selected.translation?.title ?? '0'}`,
+    isSeries,
+    seasons,
+  };
 }
 
 module.exports = { getKodikStreams };
