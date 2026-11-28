@@ -14,23 +14,28 @@ app.get('/health', (req, res) => {
   res.json({ status: 'ok', message: 'Backend работает' });
 });
 
-// Единый эндпоинт: ищет одновременно в HDRezka и Kodik
-// Пример: http://localhost:4000/api/stream?kpId=435&title=Зеленая миля&year=1999
 app.get('/api/stream', async (req, res) => {
-  const { kpId, title, year } = req.query;
+  const { kpId, title, year, translatorId, season, episode } = req.query;
 
   if (!kpId && !title) {
     return res.status(400).json({ error: 'Нужен kpId или title' });
   }
 
   const [kodikRes, rezkaRes] = await Promise.allSettled([
-    kpId ? getKodikStreams(kpId) : Promise.resolve([]),
-    title ? getRezkaStreams(title, year) : Promise.resolve([]),
+    kpId && !translatorId ? getKodikStreams(kpId) : Promise.resolve([]),
+    title
+      ? getRezkaStreams(title, year, { translatorId, season, episode })
+      : Promise.resolve({ streams: [], translations: [], currentTranslatorId: null, isSeries: false }),
   ]);
+
+  const rezkaData =
+    rezkaRes.status === 'fulfilled' && rezkaRes.value
+      ? rezkaRes.value
+      : { streams: [], translations: [], currentTranslatorId: null, isSeries: false };
 
   const rawStreams = [
     ...(kodikRes.status === 'fulfilled' ? kodikRes.value : []),
-    ...(rezkaRes.status === 'fulfilled' ? rezkaRes.value : []),
+    ...(Array.isArray(rezkaData.streams) ? rezkaData.streams : []),
   ];
 
   const baseHost = `${req.protocol}://${req.get('host')}`;
@@ -46,6 +51,9 @@ app.get('/api/stream', async (req, res) => {
   res.json({
     count: streams.length,
     streams,
+    translations: rezkaData.translations || [],
+    currentTranslatorId: rezkaData.currentTranslatorId || null,
+    isSeries: Boolean(rezkaData.isSeries),
     errors: {
       kodik: kodikRes.status === 'rejected' ? kodikRes.reason?.message : null,
       rezka: rezkaRes.status === 'rejected' ? rezkaRes.reason?.message : null,
@@ -53,7 +61,6 @@ app.get('/api/stream', async (req, res) => {
   });
 });
 
-// Встроенный HLS-прокси (.m3u8 и .ts сегменты)
 app.get('/api/proxy', async (req, res) => {
   const targetUrl = req.query.url;
   const referer = req.query.referer || '';

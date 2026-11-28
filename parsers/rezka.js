@@ -14,7 +14,6 @@ const BASE_HEADERS = {
   'Accept-Language': 'ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7',
 };
 
-// Генерация всех мусорных вставок HDRezka (2- и 3-символьные комбинации @#!^$ в base64)
 function buildTrashList() {
   const chars = ['@', '#', '!', '^', '$'];
   const list = [];
@@ -31,11 +30,9 @@ function buildTrashList() {
 
 const TRASH_B64 = buildTrashList();
 
-// Универсальный декодер строки потоков HDRezka
 function decodeRezkaStreams(raw) {
   if (!raw || typeof raw !== 'string') return [];
 
-  // Если поток не зашифрован (сразу начинается с [360p] или http)
   let decoded = raw;
   if (raw.startsWith('#h')) {
     let cleaned = raw.slice(2);
@@ -55,7 +52,6 @@ function decodeRezkaStreams(raw) {
     }
   }
 
-  // Разбираем формат: [720p]https://...mp4 or https://...m3u8,[1080p]...
   const qualities = [];
   const parts = decoded.split(',');
   for (const part of parts) {
@@ -71,7 +67,7 @@ function decodeRezkaStreams(raw) {
   return qualities;
 }
 
-async function tryMirror(mirror, title, year) {
+async function tryMirror(mirror, title, year, options = {}) {
   const headers = { ...BASE_HEADERS, Referer: `${mirror}/` };
 
   // 1. Поиск фильма
@@ -103,16 +99,27 @@ async function tryMirror(mirror, title, year) {
 
   if (!targetHref) {
     console.log(`[Rezka] ${mirror}: ничего не найдено в поиске`);
-    return [];
+    return null;
   }
 
   const fullUrl = new URL(targetHref, mirror).toString();
   console.log(`[Rezka] ${mirror}: найдена страница ${fullUrl}`);
 
-  // 2. Загрузка страницы фильма
+  // 2. Загрузка страницы фильма и парсинг озвучек
   const { data: pageHtml } = await axios.get(fullUrl, {
     headers,
     timeout: 8000,
+  });
+
+  const $page = cheerio.load(pageHtml);
+  const translations = [];
+
+  $page('#translators-list .b-translator__item').each((_, el) => {
+    const id = $page(el).attr('data-translator_id');
+    const name = ($page(el).attr('title') || $page(el).text() || '').trim();
+    if (id && name) {
+      translations.push({ id: String(id), name });
+    }
   });
 
   const movieMatch = pageHtml.match(/initCDNMoviesEvents\(\s*(\d+)\s*,\s*(\d+)/);
@@ -121,22 +128,26 @@ async function tryMirror(mirror, title, year) {
 
   const isSeries = Boolean(seriesMatch && !movieMatch);
   const movieId = movieMatch?.[1] || seriesMatch?.[1] || idFromUrl;
-  const translatorId = movieMatch?.[2] || seriesMatch?.[2] || '238';
+  const defaultTranslatorId =
+    movieMatch?.[2] || seriesMatch?.[2] || translations[0]?.id || '238';
+  const activeTranslatorId = options.translatorId
+    ? String(options.translatorId)
+    : String(defaultTranslatorId);
 
   if (!movieId) {
     console.log(`[Rezka] ${mirror}: не удалось вытащить movieId`);
-    return [];
+    return null;
   }
 
-  // 3. Запрос потоков
+  // 3. Запрос потоков для выбранной озвучки
   const form = new URLSearchParams({
     id: movieId,
-    translator_id: translatorId,
+    translator_id: activeTranslatorId,
     action: isSeries ? 'get_stream' : 'get_movie',
   });
   if (isSeries) {
-    form.set('season', '1');
-    form.set('episode', '1');
+    form.set('season', String(options.season || 1));
+    form.set('episode', String(options.episode || 1));
   }
 
   const { data: cdnData } = await axios.post(
@@ -156,33 +167,40 @@ async function tryMirror(mirror, title, year) {
 
   if (!cdnData?.success || !cdnData?.url) {
     console.log(`[Rezka] ${mirror}: CDN не вернул url (success=${cdnData?.success})`);
-    return [];
+    return null;
   }
 
   const streams = decodeRezkaStreams(cdnData.url);
-  console.log(`[Rezka] ${mirror}: расшифровано качеств — ${streams.length}`);
+  console.log(
+    `[Rezka] ${mirror}: качеств — ${streams.length}, озвучек — ${translations.length}`
+  );
 
-  return streams.map((s) => ({
-    source: 'HDRezka',
-    quality: s.quality,
-    url: s.url,
-    referer: `${mirror}/`,
-  }));
+  return {
+    streams: streams.map((s) => ({
+      source: 'HDRezka',
+      quality: s.quality,
+      url: s.url,
+      referer: `${mirror}/`,
+    })),
+    translations,
+    currentTranslatorId: activeTranslatorId,
+    isSeries,
+  };
 }
 
-async function getRezkaStreams(title, year = '') {
-  if (!title) return [];
+async function getRezkaStreams(title, year = '', options = {}) {
+  if (!title) return { streams: [], translations: [], currentTranslatorId: null, isSeries: false };
 
   for (const mirror of MIRRORS) {
     try {
-      const streams = await tryMirror(mirror, title, year);
-      if (streams.length > 0) return streams;
+      const result = await tryMirror(mirror, title, year, options);
+      if (result && result.streams.length > 0) return result;
     } catch (err) {
       console.log(`[Rezka] ${mirror} ошибка: ${err.message}`);
     }
   }
 
-  return [];
+  return { streams: [], translations: [], currentTranslatorId: null, isSeries: false };
 }
 
 module.exports = { getRezkaStreams };
