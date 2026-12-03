@@ -3,7 +3,12 @@ const cors = require('cors');
 const axios = require('axios');
 const https = require('https');
 const { getRezkaStreams } = require('./parsers/rezka');
-const { getKodikStreams } = require('./parsers/kodik');
+const {
+  getKodikStreams,
+  getKodikAnimeCatalog,
+  searchKodikAnime,
+  getKodikAnimeDetail,
+} = require('./parsers/kodik');
 const { getAniLibertyStreams } = require('./parsers/aniliberty');
 const { getLampacStreams } = require('./parsers/lampac');
 
@@ -23,6 +28,8 @@ app.get('/api/stream', async (req, res) => {
   const {
     kpId,
     imdbId,
+    shikimoriId,
+    kodikId,
     title,
     originalTitle,
     year,
@@ -33,8 +40,8 @@ app.get('/api/stream', async (req, res) => {
     category,
   } = req.query;
 
-  if (!kpId && !title && !imdbId) {
-    return res.status(400).json({ error: 'Нужен kpId, imdbId или title' });
+  if (!kpId && !title && !imdbId && !shikimoriId && !kodikId) {
+    return res.status(400).json({ error: 'Нужен kpId, imdbId, shikimoriId, kodikId или title' });
   }
 
   const trStr = translatorId ? String(translatorId) : '';
@@ -69,9 +76,11 @@ app.get('/api/stream', async (req, res) => {
       : Promise.resolve(emptyResult),
     // Для аниме (или как резерв, если не запрошен только Lampac/Rezka) — вызываем Kodik
     (animeMode || (!wantLampacOnly && !wantRezkaOnly)) &&
-    (kpId || title) &&
+    (kpId || shikimoriId || kodikId || title) &&
     !wantAniLibertyOnly
       ? getKodikStreams(kpId || null, {
+          shikimoriId,
+          kodikId,
           title,
           year,
           translatorId: wantKodikOnly ? trStr : null,
@@ -352,6 +361,48 @@ app.get('/api/tmdb', async (req, res) => {
     const status = err.response?.status || 502;
     console.error('TMDB proxy error:', err.message);
     return res.status(status).json({ error: 'TMDB request failed', details: err.message });
+  }
+});
+
+// Каталог, поиск и детали аниме из базы Kodik
+app.get('/api/kodik/catalog', async (req, res) => {
+  try {
+    const { page = 1, limit = 36, sort = '', genre = '', year = '', age = '' } = req.query;
+    const data = await getKodikAnimeCatalog({ page, limit, sort, genre, year, age });
+    res.setHeader('Cache-Control', 'public, max-age=180');
+    return res.json(data);
+  } catch (err) {
+    console.error('Kodik catalog error:', err.message);
+    return res.status(502).json({ error: 'Kodik catalog error', details: err.message });
+  }
+});
+
+app.get('/api/kodik/search', async (req, res) => {
+  try {
+    const q = String(req.query.q || req.query.query || '').trim();
+    if (!q) return res.json({ items: [], totalPages: 1 });
+    const data = await searchKodikAnime(q);
+    res.setHeader('Cache-Control', 'public, max-age=180');
+    return res.json(data);
+  } catch (err) {
+    console.error('Kodik search error:', err.message);
+    return res.status(502).json({ error: 'Kodik search error', details: err.message });
+  }
+});
+
+app.get('/api/kodik/detail', async (req, res) => {
+  try {
+    const { kodikId = '', shikimoriId = '', kpId = '', title = '' } = req.query;
+    if (!kodikId && !shikimoriId && !kpId && !title) {
+      return res.status(400).json({ error: 'Нужен kodikId, shikimoriId, kpId или title' });
+    }
+    const detail = await getKodikAnimeDetail({ kodikId, shikimoriId, kpId, title });
+    if (!detail) return res.status(404).json({ error: 'Аниме не найдено в Kodik' });
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    return res.json(detail);
+  } catch (err) {
+    console.error('Kodik detail error:', err.message);
+    return res.status(502).json({ error: 'Kodik detail error', details: err.message });
   }
 });
 
