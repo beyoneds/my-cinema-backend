@@ -1,7 +1,30 @@
+const fs = require('fs');
+const path = require('path');
 const express = require('express');
 const cors = require('cors');
 const axios = require('axios');
 const https = require('https');
+
+// Подгружаем локальный .env без лишних зависимостей
+try {
+  const envPath = path.join(__dirname, '.env');
+  if (fs.existsSync(envPath)) {
+    const lines = fs.readFileSync(envPath, 'utf8').split(/\r?\n/);
+    for (const line of lines) {
+      const m = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$/);
+      if (!m) continue;
+      const key = m[1];
+      let val = m[2].trim();
+      if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+        val = val.slice(1, -1);
+      }
+      if (!process.env[key]) process.env[key] = val;
+    }
+  }
+} catch {
+  // ignore .env read errors
+}
+
 const { getRezkaStreams } = require('./parsers/rezka');
 const {
   getKodikStreams,
@@ -10,7 +33,7 @@ const {
   getKodikAnimeDetail,
 } = require('./parsers/kodik');
 const { getAniLibertyStreams } = require('./parsers/aniliberty');
-const { getLampacStreams } = require('./parsers/lampac');
+const { getJackettStreams, searchJackettTorrents } = require('./parsers/jackett');
 
 const insecureHttpsAgent = new https.Agent({ rejectUnauthorized: false });
 
@@ -47,19 +70,21 @@ app.get('/api/stream', async (req, res) => {
   const trStr = translatorId ? String(translatorId) : '';
   const wantKodikOnly = trStr.startsWith('kodik:');
   const wantAniLibertyOnly = trStr.startsWith('aniliberty:');
-  const wantLampacOnly = trStr.startsWith('lampac:');
+  const wantJackettOnly = trStr.startsWith('jackett:');
   const wantRezkaOnly = Boolean(
-    trStr && !wantKodikOnly && !wantAniLibertyOnly && !wantLampacOnly
+    trStr && !wantKodikOnly && !wantAniLibertyOnly && !wantJackettOnly
   );
 
   const animeMode =
-    !wantLampacOnly &&
+    !wantJackettOnly &&
     !wantRezkaOnly &&
     (isAnime === 'true' ||
       isAnime === '1' ||
       category === 'anime' ||
       wantKodikOnly ||
       wantAniLibertyOnly);
+
+  const isSeriesHint = category === 'series' || Boolean(season || episode);
 
   const emptyResult = {
     streams: [],
@@ -69,13 +94,13 @@ app.get('/api/stream', async (req, res) => {
     seasons: [],
   };
 
-  const [aniRes, kodikRes, lampacRes, rezkaRes] = await Promise.allSettled([
+  const [aniRes, kodikRes, jackettRes, rezkaRes] = await Promise.allSettled([
     // Для аниме — вызываем AniLiberty
     animeMode && title && !wantKodikOnly
       ? getAniLibertyStreams(title, year, { episode })
       : Promise.resolve(emptyResult),
-    // Для аниме (или как резерв, если не запрошен только Lampac/Rezka) — вызываем Kodik
-    (animeMode || (!wantLampacOnly && !wantRezkaOnly)) &&
+    // Для аниме (или как резерв, если не запрошен только Jackett/Rezka) — вызываем Kodik
+    (animeMode || (!wantJackettOnly && !wantRezkaOnly)) &&
     (kpId || shikimoriId || kodikId || title) &&
     !wantAniLibertyOnly
       ? getKodikStreams(kpId || null, {
@@ -88,15 +113,20 @@ app.get('/api/stream', async (req, res) => {
           episode,
         })
       : Promise.resolve(emptyResult),
-    // Для фильмов и сериалов — вызываем локальный сервер Lampac
+    // Для фильмов и сериалов — вызываем Jackett (jac.qhome.ge) + локальный TorrServer на VPS
     !animeMode && !wantRezkaOnly
-      ? getLampacStreams(
-          { kpId, imdbId, title, originalTitle, year },
-          { translatorId: wantLampacOnly ? trStr : null, season, episode }
+      ? getJackettStreams(
+          { title, originalTitle, year },
+          {
+            translatorId: wantJackettOnly ? trStr : null,
+            season,
+            episode,
+            isSeries: isSeriesHint,
+          }
         )
       : Promise.resolve(emptyResult),
-    // Резерв HDRezka для фильмов/сериалов, если не запрошен строго Lampac
-    !animeMode && title && !wantLampacOnly
+    // Резерв HDRezka для фильмов/сериалов, если не запрошен строго Jackett
+    !animeMode && title && !wantJackettOnly
       ? getRezkaStreams(title, year, {
           translatorId: wantRezkaOnly ? trStr : null,
           season,
@@ -109,26 +139,26 @@ app.get('/api/stream', async (req, res) => {
     aniRes.status === 'fulfilled' && aniRes.value ? aniRes.value : emptyResult;
   const kodikData =
     kodikRes.status === 'fulfilled' && kodikRes.value ? kodikRes.value : emptyResult;
-  const lampacData =
-    lampacRes.status === 'fulfilled' && lampacRes.value ? lampacRes.value : emptyResult;
+  const jackettData =
+    jackettRes.status === 'fulfilled' && jackettRes.value ? jackettRes.value : emptyResult;
   const rezkaData =
     rezkaRes.status === 'fulfilled' && rezkaRes.value ? rezkaRes.value : emptyResult;
 
   const aniStreams = Array.isArray(aniData.streams) ? aniData.streams : [];
   const kodikStreams = Array.isArray(kodikData.streams) ? kodikData.streams : [];
-  const lampacStreams = Array.isArray(lampacData.streams) ? lampacData.streams : [];
+  const jackettStreams = Array.isArray(jackettData.streams) ? jackettData.streams : [];
   const rezkaStreams = Array.isArray(rezkaData.streams) ? rezkaData.streams : [];
 
   let primary = emptyResult;
   if (wantAniLibertyOnly) primary = aniData;
   else if (wantKodikOnly) primary = kodikData;
-  else if (wantLampacOnly) primary = lampacData;
+  else if (wantJackettOnly) primary = jackettData;
   else if (wantRezkaOnly) primary = rezkaData;
   else if (animeMode) {
     if (aniStreams.length > 0) primary = aniData;
     else if (kodikStreams.length > 0) primary = kodikData;
   } else {
-    if (lampacStreams.length > 0) primary = lampacData;
+    if (jackettStreams.length > 0) primary = jackettData;
     else if (rezkaStreams.length > 0) primary = rezkaData;
     else if (kodikStreams.length > 0) primary = kodikData;
   }
@@ -148,12 +178,12 @@ app.get('/api/stream', async (req, res) => {
     rawUrl: item.url,
   }));
 
-  // Объединяем доступные озвучки в соответствии с режимом (аниме vs фильмы/сериалы)
+  // Объединяем доступные озвучки/раздачи в соответствии с режимом (аниме vs фильмы/сериалы)
   const mergedTranslations = [];
   const seenTr = new Set();
   const translationSources = animeMode
     ? [aniData.translations, kodikData.translations]
-    : [lampacData.translations, rezkaData.translations, kodikData.translations];
+    : [jackettData.translations, rezkaData.translations, kodikData.translations];
 
   for (const list of translationSources) {
     for (const t of list || []) {
@@ -167,8 +197,8 @@ app.get('/api/stream', async (req, res) => {
   const seasons =
     primary.seasons?.length > 0
       ? primary.seasons
-      : lampacData.seasons?.length > 0
-        ? lampacData.seasons
+      : jackettData.seasons?.length > 0
+        ? jackettData.seasons
         : kodikData.seasons?.length > 0
           ? kodikData.seasons
           : aniData.seasons || [];
@@ -180,7 +210,7 @@ app.get('/api/stream', async (req, res) => {
     currentTranslatorId: primary.currentTranslatorId || null,
     isSeries: Boolean(
       primary.isSeries ||
-        lampacData.isSeries ||
+        jackettData.isSeries ||
         aniData.isSeries ||
         kodikData.isSeries ||
         rezkaData.isSeries
@@ -189,10 +219,31 @@ app.get('/api/stream', async (req, res) => {
     errors: {
       aniliberty: aniRes.status === 'rejected' ? aniRes.reason?.message : null,
       kodik: kodikRes.status === 'rejected' ? kodikRes.reason?.message : null,
-      lampac: lampacRes.status === 'rejected' ? lampacRes.reason?.message : null,
+      jackett: jackettRes.status === 'rejected' ? jackettRes.reason?.message : null,
       rezka: rezkaRes.status === 'rejected' ? rezkaRes.reason?.message : null,
     },
   });
+});
+
+// Прямой поиск раздач в Jackett (jac.qhome.ge)
+app.get('/api/torrents', async (req, res) => {
+  try {
+    const { title = '', originalTitle = '', year = '', isSeries = '', season = '' } = req.query;
+    if (!title && !originalTitle) {
+      return res.status(400).json({ error: 'Нужен параметр title или originalTitle' });
+    }
+    const items = await searchJackettTorrents({
+      title,
+      originalTitle,
+      year,
+      isSeries: isSeries === 'true' || isSeries === '1',
+      season: season ? Number(season) : null,
+    });
+    return res.json({ count: items.length, items });
+  } catch (err) {
+    console.error('Jackett torrents error:', err.message);
+    return res.status(502).json({ error: 'Jackett search failed', details: err.message });
+  }
 });
 
 app.get('/api/proxy', async (req, res) => {
