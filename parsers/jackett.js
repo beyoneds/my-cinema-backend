@@ -3,8 +3,10 @@ const crypto = require('crypto');
 
 const VIDEO_EXT_RE = /\.(mp4|mkv|webm|m4v|mov|avi|ts)$/i;
 const SEARCH_CACHE_TTL_MS = 5 * 60 * 1000;
+const INDEXERS_CACHE_TTL_MS = 30 * 60 * 1000;
 const searchCache = new Map();
 const torrentStore = new Map(); // id -> { link, title, quality, size, seeders, tracker }
+let indexersCache = { ts: 0, ids: [] };
 
 function getConfig() {
   return {
@@ -67,8 +69,64 @@ function scoreTorrent(item, { isSeries = false, season = null } = {}) {
   return score;
 }
 
-async function queryJackettOnce(query, categoryIds = '') {
+async function getConfiguredIndexers() {
+  const envList = String(process.env.JACKETT_INDEXERS || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (envList.length > 0) return envList;
+
+  if (indexersCache.ids.length > 0 && Date.now() - indexersCache.ts < INDEXERS_CACHE_TTL_MS) {
+    return indexersCache.ids;
+  }
+
   const { jackettUrl, jackettApiKey } = getConfig();
+  try {
+    const { data: xml } = await axios.get(
+      `${jackettUrl}/api/v2.0/indexers/all/results/torznab/api?t=indexers&configured=true&apikey=${encodeURIComponent(
+        jackettApiKey
+      )}`,
+      { timeout: 8000 }
+    );
+    const ids = [];
+    const re = /<indexer\s+id="([^"]+)"/g;
+    let m;
+    while ((m = re.exec(String(xml || ''))) !== null) {
+      if (m[1] && m[1] !== 'anilibria') ids.push(m[1]);
+    }
+    if (ids.length > 0) {
+      indexersCache = { ts: Date.now(), ids };
+      return ids;
+    }
+  } catch (err) {
+    console.warn('[Jackett] Не удалось получить список индексаторов:', err.message);
+  }
+
+  return ['all'];
+}
+
+async function querySingleIndexer(indexerId, query, categoryIds = '') {
+  const { jackettUrl, jackettApiKey } = getConfig();
+  const params = new URLSearchParams({
+    apikey: jackettApiKey,
+    Query: query,
+  });
+  if (categoryIds) {
+    params.set('Category[]', categoryIds);
+  }
+
+  const { data } = await axios.get(
+    `${jackettUrl}/api/v2.0/indexers/${encodeURIComponent(indexerId)}/results?${params.toString()}`,
+    {
+      timeout: indexerId === 'all' ? 18000 : 8500,
+      headers: { Accept: 'application/json' },
+    }
+  );
+  return Array.isArray(data?.Results) ? data.Results : [];
+}
+
+async function queryJackettOnce(query, categoryIds = '') {
+  const { jackettApiKey } = getConfig();
   if (!jackettApiKey) {
     throw new Error('Не задан JACKETT_API_KEY в .env на сервере');
   }
@@ -79,43 +137,37 @@ async function queryJackettOnce(query, categoryIds = '') {
     return cached.items;
   }
 
-  const params = new URLSearchParams({
-    apikey: jackettApiKey,
-    Query: query,
-  });
-  if (categoryIds) {
-    params.set('Category[]', categoryIds);
-  }
+  const indexers = await getConfiguredIndexers();
+  const settled = await Promise.allSettled(
+    indexers.map((id) => querySingleIndexer(id, query, categoryIds))
+  );
 
-  const { data } = await axios.get(`${jackettUrl}/api/v2.0/indexers/all/results?${params.toString()}`, {
-    timeout: 18000,
-    headers: { Accept: 'application/json' },
-  });
-
-  const raw = Array.isArray(data?.Results) ? data.Results : [];
   const items = [];
   const seen = new Set();
 
-  for (const r of raw) {
-    const link = r.MagnetUri || r.Link || '';
-    if (!link) continue;
-    const id = shortIdForLink(link);
-    if (seen.has(id)) continue;
-    seen.add(id);
+  for (const res of settled) {
+    if (res.status !== 'fulfilled' || !Array.isArray(res.value)) continue;
+    for (const r of res.value) {
+      const link = r.MagnetUri || r.Link || '';
+      if (!link) continue;
+      const id = shortIdForLink(link);
+      if (seen.has(id)) continue;
+      seen.add(id);
 
-    const entry = {
-      id,
-      title: String(r.Title || '').trim(),
-      quality: detectQuality(r.Title),
-      sizeBytes: Number(r.Size) || 0,
-      size: formatSize(r.Size),
-      seeders: Number(r.Seeders) || 0,
-      peers: Number(r.Peers) || 0,
-      tracker: String(r.Tracker || '').trim(),
-      link,
-    };
-    items.push(entry);
-    torrentStore.set(id, entry);
+      const entry = {
+        id,
+        title: String(r.Title || '').trim(),
+        quality: detectQuality(r.Title),
+        sizeBytes: Number(r.Size) || 0,
+        size: formatSize(r.Size),
+        seeders: Number(r.Seeders) || 0,
+        peers: Number(r.Peers) || 0,
+        tracker: String(r.Tracker || '').trim(),
+        link,
+      };
+      items.push(entry);
+      torrentStore.set(id, entry);
+    }
   }
 
   if (searchCache.size > 150) {
